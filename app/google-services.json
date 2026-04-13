@@ -1,0 +1,76 @@
+{
+  "project_info": {
+    "project_number": "36820895099",
+    "project_id": "app-dev-a5f0c",
+    "storage_bucket": "app-dev-a5f0c.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:36820895099:android:417889969c0eb90f77e9de",
+        "android_client_info": {
+          "package_name": "com.waste2worth"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "36820895099-stqd4b16siimk17rgc4ottd0jjvi9lmb.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyAsiHW3ul1ZPK8gAcXUENHdMZGtzXt4NXs"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "36820895099-stqd4b16siimk17rgc4ottd0jjvi9lmb.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    },
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:36820895099:android:75fc45eaf90213b077e9de",
+        "android_client_info": {
+          "package_name": "com.waste2worth"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "36820895099-48smp392ufvh0rgtjrgvnbgnfgvs1git.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.waste2worth",
+            "certificate_hash": "fd8eaffb5d12b7b8968934ceb222683ac66f31f5"
+          }
+        },
+        {
+          "client_id": "36820895099-stqd4b16siimk17rgc4ottd0jjvi9lmb.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyAsiHW3ul1ZPK8gAcXUENHdMZGtzXt4NXs"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "36820895099-stqd4b16siimk17rgc4ottd0jjvi9lmb.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

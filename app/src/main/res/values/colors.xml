@@ -1,0 +1,20 @@
+<resources>
+
+    <color name="bg_mint">#C9D7D0</color>
+    <color name="primary_green">#4CC16E</color>
+    <color name="bright_green">#00E676</color>
+    <color name="card_white">#FFFFFF</color>
+    <color name="text_black">#000000</color>
+    <color name="gray_border">#BDBDBD</color>
+    <color name="sage_card">#EAF5EC</color>
+    <color name="sky_card">#E8F4FF</color>
+    <color name="peach_card">#FFF1E8</color>
+    <color name="lavender_card">#F4ECFF</color>
+    <color name="rose_card">#FFF0F0</color>
+    <color name="chip_green">#2E7D32</color>
+    <color name="chip_blue">#1565C0</color>
+    <color name="chip_orange">#EF6C00</color>
+    <color name="chip_red">#C62828</color>
+    <color name="chip_purple">#6A1B9A</color>
+
+</resources>
