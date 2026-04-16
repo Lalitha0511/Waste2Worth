@@ -16,8 +16,10 @@ import com.google.android.gms.auth.api.signin.GoogleSignIn
 import com.google.android.gms.auth.api.signin.GoogleSignInClient
 import com.google.android.gms.auth.api.signin.GoogleSignInOptions
 import com.google.android.gms.common.api.ApiException
+import com.google.firebase.auth.EmailAuthProvider
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseAuthInvalidCredentialsException
+import com.google.firebase.auth.FirebaseAuthInvalidUserException
 import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.firestore.FirebaseFirestore
 
@@ -85,16 +87,7 @@ class LoginActivity : AppCompatActivity() {
                     if (task.isSuccessful) {
                         navigateByRole(auth.currentUser!!.uid)
                     } else {
-                        val e = task.exception
-                        val err = e?.message ?: "Unknown error"
-                        
-                        if (e is FirebaseAuthInvalidCredentialsException || err.contains("INVALID_LOGIN_CREDENTIALS")) {
-                            Toast.makeText(this, "Incorrect email or password.", Toast.LENGTH_LONG).show()
-                        } else if (err.contains("no user") || err.contains("NOT_FOUND")) {
-                            showRegisterDialog(email, pwd)
-                        } else {
-                            Toast.makeText(this, "Login error: $err", Toast.LENGTH_LONG).show()
-                        }
+                        handleManualLoginFailure(email, pwd, task.exception)
                     }
                 }
         }
@@ -152,6 +145,62 @@ class LoginActivity : AppCompatActivity() {
                 Toast.makeText(this, "Google Error: ${e.statusCode}. Check your SHA-1 in Firebase Console.", Toast.LENGTH_LONG).show()
             }
         }
+    }
+
+    private fun handleManualLoginFailure(email: String, pwd: String, error: Exception?) {
+        val err = error?.message.orEmpty()
+        val errUpper = err.uppercase()
+
+        if (error is FirebaseAuthInvalidUserException ||
+            err.contains("no user", ignoreCase = true) ||
+            errUpper.contains("USER_NOT_FOUND") ||
+            errUpper.contains("NOT_FOUND")
+        ) {
+            showRegisterDialog(email, pwd)
+            return
+        }
+
+        if (error is FirebaseAuthInvalidCredentialsException ||
+            errUpper.contains("INVALID_LOGIN_CREDENTIALS")
+        ) {
+            auth.fetchSignInMethodsForEmail(email)
+                .addOnSuccessListener { result ->
+                    val methods = result.signInMethods ?: emptyList()
+                    val hasGoogleOnly =
+                        methods.contains(GoogleAuthProvider.GOOGLE_SIGN_IN_METHOD) &&
+                                !methods.contains(EmailAuthProvider.EMAIL_PASSWORD_SIGN_IN_METHOD)
+
+                    when {
+                        hasGoogleOnly -> {
+                            Toast.makeText(
+                                this,
+                                "This account was created with Google. Please use Google Sign-In.",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+
+                        methods.isEmpty() -> showRegisterDialog(email, pwd)
+
+                        else -> {
+                            Toast.makeText(
+                                this,
+                                "Incorrect email or password.",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
+                }
+                .addOnFailureListener {
+                    Toast.makeText(this, "Incorrect email or password.", Toast.LENGTH_LONG).show()
+                }
+            return
+        }
+
+        Toast.makeText(
+            this,
+            "Login error: ${if (err.isBlank()) "Unknown error" else err}",
+            Toast.LENGTH_LONG
+        ).show()
     }
 
     private fun navigateByRole(uid: String) {

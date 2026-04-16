@@ -7,7 +7,11 @@ import android.widget.EditText
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import com.google.firebase.auth.EmailAuthProvider
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseAuthException
+import com.google.firebase.auth.FirebaseAuthRecentLoginRequiredException
+import com.google.firebase.auth.FirebaseAuthUserCollisionException
 import com.google.firebase.firestore.FirebaseFirestore
 
 class DonorRegistrationActivity : AppCompatActivity() {
@@ -84,17 +88,23 @@ class DonorRegistrationActivity : AppCompatActivity() {
             val currentUid = auth.currentUser?.uid
 
             if (currentUid != null) {
-                // Google user — just save data
-                saveUserData(
-                    uid         = currentUid,
-                    name        = contactName,
-                    orgName     = orgName,
-                    email       = email,
-                    phone       = phone,
-                    address     = address,
-                    btn         = btnRegister,
-                    prefs       = prefs
-                )
+                // For Google users, link email/password so manual login works too.
+                ensureManualLoginCredential(
+                    email = email,
+                    password = password,
+                    btn = btnRegister
+                ) {
+                    saveUserData(
+                        uid         = currentUid,
+                        name        = contactName,
+                        orgName     = orgName,
+                        email       = email,
+                        phone       = phone,
+                        address     = address,
+                        btn         = btnRegister,
+                        prefs       = prefs
+                    )
+                }
             } else {
                 // Email user — create account first
                 auth.createUserWithEmailAndPassword(email, password)
@@ -128,6 +138,66 @@ class DonorRegistrationActivity : AppCompatActivity() {
         tvLogin.setOnClickListener {
             startActivity(Intent(this, LoginActivity::class.java))
         }
+    }
+
+    private fun ensureManualLoginCredential(
+        email: String,
+        password: String,
+        btn: Button,
+        onReady: () -> Unit
+    ) {
+        val user = auth.currentUser
+        if (user == null) {
+            onReady()
+            return
+        }
+
+        val hasPasswordProvider = user.providerData.any {
+            it.providerId == EmailAuthProvider.PROVIDER_ID
+        }
+        if (hasPasswordProvider) {
+            onReady()
+            return
+        }
+
+        val credential = EmailAuthProvider.getCredential(email, password)
+        user.linkWithCredential(credential)
+            .addOnSuccessListener { onReady() }
+            .addOnFailureListener { e ->
+                if (e is FirebaseAuthException && e.errorCode == "PROVIDER_ALREADY_LINKED") {
+                    onReady()
+                    return@addOnFailureListener
+                }
+
+                btn.isEnabled = true
+                btn.text = "Register as Donor"
+
+                when (e) {
+                    is FirebaseAuthUserCollisionException -> {
+                        Toast.makeText(
+                            this,
+                            "This email is already linked to another account. Please login.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+
+                    is FirebaseAuthRecentLoginRequiredException -> {
+                        Toast.makeText(
+                            this,
+                            "Please sign in with Google again and retry.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+
+                    else -> {
+                        Toast.makeText(
+                            this,
+                            "Could not enable manual login: ${e.message}",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }
     }
 
     private fun saveUserData(

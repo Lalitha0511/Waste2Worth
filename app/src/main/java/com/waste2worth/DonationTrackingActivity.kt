@@ -1,6 +1,7 @@
 package com.waste2worth
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.location.Location
@@ -25,9 +26,15 @@ class DonationTrackingActivity : AppCompatActivity(), OnMapReadyCallback {
 
     companion object {
         private const val LOCATION_REQ = 101
-        private const val TRACK_INTERVAL_MS = 5000L
-        private const val TRACK_FASTEST_MS = 3000L
+        private const val CALL_REQ = 102
+        private const val TRACK_INTERVAL_MS = 10000L
+        private const val TRACK_FASTEST_MS = 5000L
+        private const val TRACK_MIN_DISPLACEMENT_METERS = 10f
+        private const val RTDB_WRITE_MIN_DISTANCE_METERS = 15f
         private const val PICKUP_RADIUS_METERS = 100f
+        private const val INDIA_LAT = 20.5937
+        private const val INDIA_LNG = 78.9629
+        private const val INDIA_ZOOM = 5f
     }
 
     private val auth = FirebaseAuth.getInstance()
@@ -55,6 +62,11 @@ class DonationTrackingActivity : AppCompatActivity(), OnMapReadyCallback {
     private var orgLng: Double? = null
     private var receiverLat: Double? = null
     private var receiverLng: Double? = null
+    private var pendingCallNumber: String? = null
+    private var lastRtdbWriteLat: Double? = null
+    private var lastRtdbWriteLng: Double? = null
+    private var isLocationUpdatesActive = false
+    private var hasShownLocationUnavailableToast = false
 
     private lateinit var btnCall: TextView
     private lateinit var btnAction: Button
@@ -71,10 +83,10 @@ class DonationTrackingActivity : AppCompatActivity(), OnMapReadyCallback {
     private lateinit var tvHudPickupState: TextView
     private lateinit var tvMapOverlay: TextView
 
-    private var trackingListener: ValueEventListener? = null
-    private var trackingRef: DatabaseReference? = null
-    private var requestListener: ListenerRegistration? = null
+    private val firestoreListeners = mutableListOf<ListenerRegistration>()
+    private val realtimeListeners = mutableListOf<Pair<DatabaseReference, ValueEventListener>>()
     private var hasCameraFramedRoute = false
+    private var hasCameraCenteredFallback = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -154,35 +166,42 @@ class DonationTrackingActivity : AppCompatActivity(), OnMapReadyCallback {
     // ✅ ROLE
     private fun loadUserRole() {
         val uid = auth.currentUser?.uid ?: return
-        fs.collection("users").document(uid).get().addOnSuccessListener {
-            role = it.getString("role") ?: ""
-            startLocationUpdates()
-            updateActionButtons()
-        }
+        fs.collection("users").document(uid).get()
+            .addOnSuccessListener {
+                role = it.getString("role") ?: ""
+                startLocationUpdates()
+                updateActionButtons()
+            }
+            .addOnFailureListener { e ->
+                Log.e("ROLE", "Failed to load user role", e)
+            }
     }
 
     private fun listenRequestData() {
         val rId = requestId ?: return
-        requestListener = fs.collection("requests").document(rId)
-            .addSnapshotListener { snap, _ ->
+        val registration = fs.collection("requests").document(rId)
+            .addSnapshotListener { snap, error ->
+                if (error != null) {
+                    Log.e("REQUEST", "Request listener error", error)
+                    return@addSnapshotListener
+                }
+
                 val request = snap ?: return@addSnapshotListener
                 requestStatus = request.getString("status") ?: "pending"
                 donationId = request.getString("donationId") ?: donationId
 
-                donorPhone = request.getString("donorPhone") ?: donorPhone
-                receiverPhone = request.getString("receiverPhone") ?: receiverPhone
+                donorPhone = request.getString("donorPhone") ?: ""
+                receiverPhone = request.getString("receiverPhone") ?: ""
 
                 donorName = request.getString("donorOrg") ?: "Donor"
                 receiverName = request.getString("receiverOrg") ?: "Receiver"
 
-                donorLat = request.getDouble("donorLat") ?: donorLat
-                donorLng = request.getDouble("donorLng") ?: donorLng
+                donorLat = request.getDouble("donorLat")
+                donorLng = request.getDouble("donorLng")
                 orgLat = request.getDouble("organisationLat")
                     ?: request.getDouble("orgLat")
-                    ?: orgLat
                 orgLng = request.getDouble("organisationLng")
                     ?: request.getDouble("orgLng")
-                    ?: orgLng
 
                 tvDonationName.text = request.getString("donorName")
                     ?: request.getString("donorOrg")
@@ -192,11 +211,11 @@ class DonationTrackingActivity : AppCompatActivity(), OnMapReadyCallback {
                 updateActionButtons()
                 renderMap()
             }
+        firestoreListeners += registration
     }
 
-    // ✅ GPS FIX
     private fun startLocationUpdates() {
-        if (role.isBlank()) return
+        if (role.isBlank() || isLocationUpdatesActive) return
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
             != PackageManager.PERMISSION_GRANTED
@@ -219,79 +238,125 @@ class DonationTrackingActivity : AppCompatActivity(), OnMapReadyCallback {
             TRACK_INTERVAL_MS
         )
             .setMinUpdateIntervalMillis(TRACK_FASTEST_MS)
+            .setMinUpdateDistanceMeters(TRACK_MIN_DISPLACEMENT_METERS)
             .build()
 
-        locationCallback = object : LocationCallback() {
-            override fun onLocationResult(result: LocationResult) {
-                val loc = result.lastLocation ?: return
+        if (locationCallback == null) {
+            locationCallback = object : LocationCallback() {
+                override fun onLocationResult(result: LocationResult) {
+                    val loc = result.lastLocation ?: return
 
-                val rId = requestId ?: return
-                val uid = auth.currentUser?.uid ?: return
+                    val rId = requestId ?: return
+                    val uid = auth.currentUser?.uid ?: return
 
-                if (role == "receiver") {
-                    receiverLat = loc.latitude
-                    receiverLng = loc.longitude
-                } else {
-                    donorLat = loc.latitude
-                    donorLng = loc.longitude
+                    if (role == "receiver") {
+                        receiverLat = loc.latitude
+                        receiverLng = loc.longitude
+                    } else {
+                        donorLat = loc.latitude
+                        donorLng = loc.longitude
+                    }
+
+                    fs.collection("users").document(uid).update(
+                        mapOf(
+                            "latitude" to loc.latitude,
+                            "longitude" to loc.longitude
+                        )
+                    ).addOnFailureListener { e ->
+                        Log.e("GPS_UPDATE", "Failed to update user location in Firestore", e)
+                    }
+
+                    if (shouldWriteTrackingUpdate(loc)) {
+                        val updateMap = hashMapOf<String, Any>(
+                            "lastUpdatedBy" to uid,
+                            "timestamp" to System.currentTimeMillis()
+                        )
+
+                        if (role == "receiver") {
+                            updateMap["receiverLat"] = loc.latitude
+                            updateMap["receiverLng"] = loc.longitude
+                            updateMap["receiverLocation/lat"] = loc.latitude
+                            updateMap["receiverLocation/lng"] = loc.longitude
+                            updateMap["receiverLocation/accuracy"] = loc.accuracy.toDouble()
+                        } else {
+                            updateMap["donorLat"] = loc.latitude
+                            updateMap["donorLng"] = loc.longitude
+                            updateMap["donorLocation/lat"] = loc.latitude
+                            updateMap["donorLocation/lng"] = loc.longitude
+                            updateMap["donorLocation/accuracy"] = loc.accuracy.toDouble()
+                        }
+
+                        debugLog("GPS_UPDATE", "Writing RTDB location for ${role.uppercase()} lat=${loc.latitude}, lng=${loc.longitude}")
+
+                        rtdb.child("tracking").child(rId)
+                            .updateChildren(updateMap)
+                            .addOnFailureListener { e ->
+                                Log.e("GPS_UPDATE", "Failed to update tracking location in RTDB", e)
+                            }
+
+                        lastRtdbWriteLat = loc.latitude
+                        lastRtdbWriteLng = loc.longitude
+                    } else {
+                        debugLog("GPS_UPDATE", "Skipped RTDB write because movement is <= ${RTDB_WRITE_MIN_DISTANCE_METERS.toInt()}m")
+                    }
+
+                    renderMap()
                 }
-
-                fs.collection("users").document(uid).update(
-                    mapOf(
-                        "latitude" to loc.latitude,
-                        "longitude" to loc.longitude
-                    )
-                )
-
-                val map = hashMapOf<String, Any>(
-                    "lastUpdatedBy" to uid,
-                    "timestamp" to System.currentTimeMillis()
-                )
-
-                if (role == "receiver") {
-                    map["receiverLat"] = receiverLat!!
-                    map["receiverLng"] = receiverLng!!
-                    map["receiverLocation/lat"] = receiverLat!!
-                    map["receiverLocation/lng"] = receiverLng!!
-                    map["receiverLocation/accuracy"] = loc.accuracy.toDouble()
-                } else {
-                    map["donorLat"] = donorLat!!
-                    map["donorLng"] = donorLng!!
-                    map["donorLocation/lat"] = donorLat!!
-                    map["donorLocation/lng"] = donorLng!!
-                    map["donorLocation/accuracy"] = loc.accuracy.toDouble()
-                }
-
-                Log.d("TRACK", "${role.uppercase()} lat=${loc.latitude}, lng=${loc.longitude}")
-
-                rtdb.child("tracking").child(rId).updateChildren(map)
-
-                renderMap()
             }
         }
 
-        fusedLocationClient.requestLocationUpdates(
-            request,
-            locationCallback!!,
-            Looper.getMainLooper()
-        )
+        try {
+            fusedLocationClient.requestLocationUpdates(
+                request,
+                locationCallback!!,
+                Looper.getMainLooper()
+            )
+            isLocationUpdatesActive = true
+            debugLog("GPS_UPDATE", "Location updates started")
+        } catch (e: SecurityException) {
+            Log.e("GPS_UPDATE", "Missing location permission while starting updates", e)
+        }
     }
 
-    // ✅ FIREBASE TRACKING
+    private fun shouldWriteTrackingUpdate(loc: Location): Boolean {
+        val previousLat = lastRtdbWriteLat
+        val previousLng = lastRtdbWriteLng
+
+        if (previousLat == null || previousLng == null) return true
+
+        val result = FloatArray(1)
+        Location.distanceBetween(
+            previousLat,
+            previousLng,
+            loc.latitude,
+            loc.longitude,
+            result
+        )
+        return result[0] > RTDB_WRITE_MIN_DISTANCE_METERS
+    }
+
+    private fun stopLocationUpdates() {
+        if (!isLocationUpdatesActive) return
+        locationCallback?.let { fusedLocationClient.removeLocationUpdates(it) }
+        isLocationUpdatesActive = false
+        debugLog("GPS_UPDATE", "Location updates stopped")
+    }
+
     private fun listenTracking() {
         val rId = requestId ?: return
-        trackingRef = rtdb.child("tracking").child(rId)
+        val trackingRef = rtdb.child("tracking").child(rId)
 
-        trackingListener = object : ValueEventListener {
+        val trackingListener = object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
-
                 donorLat = snapshot.child("donorLat").getValue(Double::class.java)
                     ?: snapshot.child("donorLocation").child("lat").getValue(Double::class.java)
                 donorLng = snapshot.child("donorLng").getValue(Double::class.java)
                     ?: snapshot.child("donorLocation").child("lng").getValue(Double::class.java)
 
                 orgLat = snapshot.child("orgLat").getValue(Double::class.java)
+                    ?: snapshot.child("organisationLat").getValue(Double::class.java)
                 orgLng = snapshot.child("orgLng").getValue(Double::class.java)
+                    ?: snapshot.child("organisationLng").getValue(Double::class.java)
 
                 receiverLat = snapshot.child("receiverLat").getValue(Double::class.java)
                     ?: snapshot.child("receiverLocation").child("lat")
@@ -303,18 +368,20 @@ class DonationTrackingActivity : AppCompatActivity(), OnMapReadyCallback {
                 donorPhone = snapshot.child("donorPhone").getValue(String::class.java) ?: ""
                 receiverPhone = snapshot.child("receiverPhone").getValue(String::class.java) ?: ""
 
-                Log.d("TRACK", "RTDB donor=($donorLat,$donorLng) receiver=($receiverLat,$receiverLng) org=($orgLat,$orgLng)")
+                debugLog("TRACK", "RTDB donor=($donorLat,$donorLng) receiver=($receiverLat,$receiverLng) org=($orgLat,$orgLng)")
 
                 renderMap()
             }
 
-            override fun onCancelled(error: DatabaseError) {}
+            override fun onCancelled(error: DatabaseError) {
+                Log.e("TRACK", "Tracking listener cancelled: ${error.message}", error.toException())
+            }
         }
 
-        trackingRef?.addValueEventListener(trackingListener!!)
+        trackingRef.addValueEventListener(trackingListener)
+        realtimeListeners += trackingRef to trackingListener
     }
 
-    // ✅ MAP RENDER FIX
     private fun renderMap() {
         val googleMap = map ?: return
 
@@ -379,16 +446,20 @@ class DonationTrackingActivity : AppCompatActivity(), OnMapReadyCallback {
                 btnAction.alpha = if (canConfirmPickup) 1f else 0.5f
                 btnAction.text = if (canConfirmPickup) "Confirm Pickup" else "Reach donor to confirm pickup"
             }
+
+            hasShownLocationUnavailableToast = false
+            hasCameraCenteredFallback = false
         } else {
             tvDistanceInfo.text = "Calculating distance..."
             tvHudMeters.text = "Distance: --"
-        }
 
-        val focus = when {
-            routeStart != null && routeEnd != null -> routeStart
-            receiver != null -> receiver
-            donor != null -> donor
-            else -> org
+            if (!hasShownLocationUnavailableToast) {
+                Toast.makeText(this, "Location data not available", Toast.LENGTH_SHORT).show()
+                hasShownLocationUnavailableToast = true
+            }
+
+            hasCameraFramedRoute = false
+            centerMapOnBestAvailableLocation(googleMap)
         }
 
         if (routeStart != null && routeEnd != null && !hasCameraFramedRoute) {
@@ -398,10 +469,8 @@ class DonationTrackingActivity : AppCompatActivity(), OnMapReadyCallback {
                 .build()
             googleMap.animateCamera(CameraUpdateFactory.newLatLngBounds(bounds, 120))
             hasCameraFramedRoute = true
-        } else {
-            focus?.let {
-                googleMap.animateCamera(CameraUpdateFactory.newLatLngZoom(it, 15f))
-            }
+        } else if (routeStart != null && routeEnd != null) {
+            googleMap.animateCamera(CameraUpdateFactory.newLatLngZoom(routeStart, 15f))
         }
 
         tvHudPhase.text = if (isDeliveryPhase) "Phase: Delivery" else "Phase: Pickup"
@@ -414,6 +483,44 @@ class DonationTrackingActivity : AppCompatActivity(), OnMapReadyCallback {
             else -> "Pickup status: $requestStatus"
         }
         updateStatusBadge()
+    }
+
+    private fun centerMapOnBestAvailableLocation(googleMap: GoogleMap) {
+        if (hasCameraCenteredFallback) return
+        hasCameraCenteredFallback = true
+
+        val india = LatLng(INDIA_LAT, INDIA_LNG)
+        val hasLocationPermission = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+
+        if (!hasLocationPermission) {
+            googleMap.animateCamera(CameraUpdateFactory.newLatLngZoom(india, INDIA_ZOOM))
+            return
+        }
+
+        try {
+            fusedLocationClient.lastLocation
+                .addOnSuccessListener { loc ->
+                    if (loc != null) {
+                        googleMap.animateCamera(
+                            CameraUpdateFactory.newLatLngZoom(
+                                LatLng(loc.latitude, loc.longitude),
+                                12f
+                            )
+                        )
+                    } else {
+                        googleMap.animateCamera(CameraUpdateFactory.newLatLngZoom(india, INDIA_ZOOM))
+                    }
+                }
+                .addOnFailureListener {
+                    googleMap.animateCamera(CameraUpdateFactory.newLatLngZoom(india, INDIA_ZOOM))
+                }
+        } catch (e: SecurityException) {
+            Log.e("MAP_RENDER", "Location permission missing while centering fallback", e)
+            googleMap.animateCamera(CameraUpdateFactory.newLatLngZoom(india, INDIA_ZOOM))
+        }
     }
 
     private fun updatePartyUi() {
@@ -467,6 +574,9 @@ class DonationTrackingActivity : AppCompatActivity(), OnMapReadyCallback {
                 }
                 Toast.makeText(this, "Status updated: ${newStatus.uppercase()}", Toast.LENGTH_SHORT).show()
             }
+            .addOnFailureListener { e ->
+                Log.e("TRACK", "Failed to update request status", e)
+            }
     }
 
     private fun distanceMeters(start: LatLng, end: LatLng): Float {
@@ -486,57 +596,104 @@ class DonationTrackingActivity : AppCompatActivity(), OnMapReadyCallback {
         else "${meters.toInt()} m"
     }
 
-    // ✅ CALL FIX
     private fun callUser(phone: String) {
-        if (phone.isEmpty()) {
+        if (phone.isBlank()) {
             Toast.makeText(this, "Phone number not available", Toast.LENGTH_SHORT).show()
             return
         }
 
-        val intent = Intent(Intent.ACTION_DIAL)
-        intent.data = Uri.parse("tel:$phone")
-        startActivity(intent)
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CALL_PHONE)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingCallNumber = phone
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(Manifest.permission.CALL_PHONE),
+                CALL_REQ
+            )
+            return
+        }
+
+        val callIntent = Intent(Intent.ACTION_CALL, Uri.parse("tel:$phone"))
+        try {
+            if (callIntent.resolveActivity(packageManager) == null) {
+                throw ActivityNotFoundException("No app found for ACTION_CALL")
+            }
+            startActivity(callIntent)
+        } catch (e: ActivityNotFoundException) {
+            Log.e("PHONE", "ACTION_CALL unavailable, trying ACTION_DIAL", e)
+            openDialFallback(phone)
+        } catch (e: SecurityException) {
+            Log.e("PHONE", "CALL_PHONE permission denied at runtime, trying ACTION_DIAL", e)
+            openDialFallback(phone)
+        }
     }
 
-    // ✅ PERMISSION
+    private fun openDialFallback(phone: String) {
+        val dialIntent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:$phone"))
+        try {
+            if (dialIntent.resolveActivity(packageManager) == null) {
+                throw ActivityNotFoundException("No app found for ACTION_DIAL")
+            }
+            startActivity(dialIntent)
+        } catch (e: ActivityNotFoundException) {
+            Log.e("PHONE", "No calling app available", e)
+            Toast.makeText(this, "Phone: $phone", Toast.LENGTH_LONG).show()
+        }
+    }
+
     override fun onRequestPermissionsResult(
         requestCode: Int,
         permissions: Array<out String>,
         grantResults: IntArray
     ) {
-        if (requestCode == LOCATION_REQ &&
-            grantResults.isNotEmpty() &&
-            grantResults[0] == PackageManager.PERMISSION_GRANTED
-        ) {
-            startLocationUpdates()
-        } else {
-            Toast.makeText(this, "Enable location permission for live tracking", Toast.LENGTH_SHORT).show()
-            updateMyLocationLayer()
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+
+        when (requestCode) {
+            LOCATION_REQ -> {
+                if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                    startLocationUpdates()
+                } else {
+                    Toast.makeText(this, "Enable location permission for live tracking", Toast.LENGTH_SHORT).show()
+                    updateMyLocationLayer()
+                }
+            }
+
+            CALL_REQ -> {
+                val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+                val phone = pendingCallNumber
+                pendingCallNumber = null
+
+                if (granted && !phone.isNullOrBlank()) {
+                    callUser(phone)
+                } else if (!granted) {
+                    Toast.makeText(this, "Call permission denied", Toast.LENGTH_SHORT).show()
+                }
+            }
         }
     }
 
-    override fun onResume() {
-        super.onResume()
+    override fun onStart() {
+        super.onStart()
         startLocationUpdates()
     }
 
-    override fun onPause() {
-        super.onPause()
-        locationCallback?.let { fusedLocationClient.removeLocationUpdates(it) }
+    override fun onStop() {
+        super.onStop()
+        stopLocationUpdates()
     }
 
-    // ✅ CLEANUP
     override fun onDestroy() {
         super.onDestroy()
 
-        locationCallback?.let {
-            fusedLocationClient.removeLocationUpdates(it)
-        }
+        stopLocationUpdates()
 
-        trackingListener?.let {
-            trackingRef?.removeEventListener(it)
-        }
+        firestoreListeners.forEach { it.remove() }
+        firestoreListeners.clear()
 
-        requestListener?.remove()
+        realtimeListeners.forEach { (reference, listener) ->
+            reference.removeEventListener(listener)
+        }
+        realtimeListeners.clear()
     }
 }
